@@ -1,0 +1,503 @@
+diff -ru a/spa/include/spa/param/bluetooth/audio.h b/spa/include/spa/param/bluetooth/audio.h
+--- a/spa/include/spa/param/bluetooth/audio.h
++++ b/spa/include/spa/param/bluetooth/audio.h
+@@ -36,6 +36,7 @@
+ 	SPA_BLUETOOTH_AUDIO_CODEC_OPUS_05_DUPLEX,
+ 	SPA_BLUETOOTH_AUDIO_CODEC_OPUS_05_PRO,
+ 	SPA_BLUETOOTH_AUDIO_CODEC_OPUS_G,
++	SPA_BLUETOOTH_AUDIO_CODEC_AAC_ELD_A,
+ 
+ 	/* HFP */
+ 	SPA_BLUETOOTH_AUDIO_CODEC_CVSD = 0x100,
+diff -ru a/spa/include/spa/param/bluetooth/type-info.h b/spa/include/spa/param/bluetooth/type-info.h
+--- a/spa/include/spa/param/bluetooth/type-info.h
++++ b/spa/include/spa/param/bluetooth/type-info.h
+@@ -26,6 +26,7 @@
+ 	{ SPA_BLUETOOTH_AUDIO_CODEC_MPEG, SPA_TYPE_Int, SPA_TYPE_INFO_BLUETOOTH_AUDIO_CODEC_BASE "mpeg", NULL },
+ 	{ SPA_BLUETOOTH_AUDIO_CODEC_AAC, SPA_TYPE_Int, SPA_TYPE_INFO_BLUETOOTH_AUDIO_CODEC_BASE "aac", NULL },
+ 	{ SPA_BLUETOOTH_AUDIO_CODEC_AAC_ELD, SPA_TYPE_Int, SPA_TYPE_INFO_BLUETOOTH_AUDIO_CODEC_BASE "aac_eld", NULL },
++	{ SPA_BLUETOOTH_AUDIO_CODEC_AAC_ELD_A, SPA_TYPE_Int, SPA_TYPE_INFO_BLUETOOTH_AUDIO_CODEC_BASE "aac_eld_a", NULL },
+ 	{ SPA_BLUETOOTH_AUDIO_CODEC_APTX, SPA_TYPE_Int, SPA_TYPE_INFO_BLUETOOTH_AUDIO_CODEC_BASE "aptx", NULL },
+ 	{ SPA_BLUETOOTH_AUDIO_CODEC_APTX_HD, SPA_TYPE_Int, SPA_TYPE_INFO_BLUETOOTH_AUDIO_CODEC_BASE "aptx_hd", NULL },
+ 	{ SPA_BLUETOOTH_AUDIO_CODEC_LDAC, SPA_TYPE_Int, SPA_TYPE_INFO_BLUETOOTH_AUDIO_CODEC_BASE "ldac", NULL },
+diff -ru a/spa/plugins/bluez5/a2dp-codec-aac.c b/spa/plugins/bluez5/a2dp-codec-aac.c
+--- a/spa/plugins/bluez5/a2dp-codec-aac.c
++++ b/spa/plugins/bluez5/a2dp-codec-aac.c
+@@ -6,6 +6,7 @@
+ #include <stddef.h>
+ #include <errno.h>
+ #include <arpa/inet.h>
++#include <stdlib.h>
+ 
+ #include <spa/param/audio/format.h>
+ #include <spa/utils/dict.h>
+@@ -711,8 +712,446 @@
+ 	.get_delay = codec_get_delay,
+ };
+ 
++/*
++ * Apple's vendor AAC-ELD codec, used by iOS and macOS with AirPods.
++ * Format: https://github.com/wasdwasd0105/PicoW-usb2bt-audio/blob/main/aac-eld-apple.md
++ *
++ * Raw 480-sample AAC-ELD access units, each behind a 4-byte header (12-bit
++ * sequence number and length). The RTP timestamp counts samples: AirPods
++ * Pro 2 stop the stream after ~3 s when it counts milliseconds.
++ *
++ * bluez5.a2dp.aac_eld_a.frames sets access units per packet: 1 (10 ms,
++ * as iOS Game Mode; default) to 3 (30 ms, as iOS for music).
++ */
++#define AAC_ELD_A_VENDOR_ID	0x0000004c
++#define AAC_ELD_A_CODEC_ID	0x8001
++#define AAC_ELD_A_AOT_ELD	0x80
++#define AAC_ELD_A_FREQ_48000	0x80
++#define AAC_ELD_A_CH_MONO	0x08
++#define AAC_ELD_A_CH_STEREO	0x04
++#define AAC_ELD_A_VBR		0x80
++#define AAC_ELD_A_FRAME		480
++#define AAC_ELD_A_AU_HEADER	4
++#define AAC_ELD_A_MAX_FRAMES	3
++#define AAC_ELD_A_BITRATE	256000
++#define AAC_ELD_A_MIN_BITRATE	128000
++
++typedef struct {
++	a2dp_vendor_codec_t info;
++	uint8_t rfa0;
++	uint8_t object_type;
++	uint8_t freq_hi;
++	uint8_t freq_lo_ch;
++	uint8_t rfa1;
++	uint8_t vbr_br_hi;
++	uint8_t br_mid;
++	uint8_t br_lo;
++} __attribute__ ((packed)) a2dp_aac_eld_a_t;
++
++#define AAC_ELD_A_GET_BITRATE(c) \
++	(((c).vbr_br_hi & 0x7f) << 16 | (c).br_mid << 8 | (c).br_lo)
++
++struct props_eld_a {
++	int frames;
++};
++
++struct impl_eld_a {
++	HANDLE_AACENCODER aacenc;
++	struct rtp_header *header;
++	size_t mtu;
++	int codesize;
++	int frames_per_packet;
++	int frames_in_packet;
++	int cur_bitrate;
++	int max_bitrate;
++	uint16_t au_seq;
++	uint32_t timestamp;
++	uint32_t enc_delay;
++};
++
++static void aac_eld_a_init_conf(a2dp_aac_eld_a_t *c, uint8_t ch, int bitrate)
++{
++	spa_zero(*c);
++	c->info.vendor_id = AAC_ELD_A_VENDOR_ID;
++	c->info.codec_id = AAC_ELD_A_CODEC_ID;
++	c->object_type = AAC_ELD_A_AOT_ELD;
++	c->freq_lo_ch = AAC_ELD_A_FREQ_48000 | ch;
++	c->vbr_br_hi = AAC_ELD_A_VBR | ((bitrate >> 16) & 0x7f);
++	c->br_mid = (bitrate >> 8) & 0xff;
++	c->br_lo = bitrate & 0xff;
++}
++
++static bool aac_eld_a_parse(const void *caps, size_t caps_size, a2dp_aac_eld_a_t *c)
++{
++	if (caps == NULL || caps_size < sizeof(*c))
++		return false;
++	memcpy(c, caps, sizeof(*c));
++	return c->info.vendor_id == AAC_ELD_A_VENDOR_ID &&
++		c->info.codec_id == AAC_ELD_A_CODEC_ID &&
++		(c->object_type & AAC_ELD_A_AOT_ELD) &&
++		(c->freq_lo_ch & AAC_ELD_A_FREQ_48000) &&
++		(c->freq_lo_ch & (AAC_ELD_A_CH_MONO | AAC_ELD_A_CH_STEREO));
++}
++
++static int aac_eld_a_fill_caps(const struct media_codec *codec, uint32_t flags,
++		const struct spa_dict *settings, uint8_t caps[A2DP_MAX_CAPS_SIZE])
++{
++	a2dp_aac_eld_a_t c;
++
++	if (!eld_supported())
++		return -ENOTSUP;
++	aac_eld_a_init_conf(&c, AAC_ELD_A_CH_MONO | AAC_ELD_A_CH_STEREO, AAC_ELD_A_BITRATE);
++	memcpy(caps, &c, sizeof(c));
++	return sizeof(c);
++}
++
++static int aac_eld_a_select_config(const struct media_codec *codec, uint32_t flags,
++		const void *caps, size_t caps_size,
++		const struct media_codec_audio_info *info,
++		const struct spa_dict *settings, uint8_t config[A2DP_MAX_CAPS_SIZE],
++		void **config_data)
++{
++	a2dp_aac_eld_a_t remote, c;
++	int bitrate;
++
++	if (!eld_supported())
++		return -ENOTSUP;
++	if (!aac_eld_a_parse(caps, caps_size, &remote))
++		return -ENOTSUP;
++
++	bitrate = AAC_ELD_A_GET_BITRATE(remote);
++	if (bitrate < AAC_ELD_A_MIN_BITRATE || bitrate > AAC_ELD_A_BITRATE)
++		bitrate = AAC_ELD_A_BITRATE;
++
++	aac_eld_a_init_conf(&c,
++			(remote.freq_lo_ch & AAC_ELD_A_CH_STEREO) ? AAC_ELD_A_CH_STEREO : AAC_ELD_A_CH_MONO,
++			bitrate);
++	memcpy(config, &c, sizeof(c));
++	return sizeof(c);
++}
++
++static int aac_eld_a_validate_config(const struct media_codec *codec, uint32_t flags,
++			const void *caps, size_t caps_size,
++			struct spa_audio_info *info)
++{
++	a2dp_aac_eld_a_t c;
++
++	if (!aac_eld_a_parse(caps, caps_size, &c))
++		return -EINVAL;
++
++	spa_zero(*info);
++	info->media_type = SPA_MEDIA_TYPE_audio;
++	info->media_subtype = SPA_MEDIA_SUBTYPE_raw;
++	info->info.raw.format = SPA_AUDIO_FORMAT_S16;
++	info->info.raw.rate = 48000;
++	if (c.freq_lo_ch & AAC_ELD_A_CH_STEREO) {
++		info->info.raw.channels = 2;
++		info->info.raw.position[0] = SPA_AUDIO_CHANNEL_FL;
++		info->info.raw.position[1] = SPA_AUDIO_CHANNEL_FR;
++	} else {
++		info->info.raw.channels = 1;
++		info->info.raw.position[0] = SPA_AUDIO_CHANNEL_MONO;
++	}
++	return 0;
++}
++
++static int aac_eld_a_enum_config(const struct media_codec *codec, uint32_t flags,
++		const void *caps, size_t caps_size, uint32_t id, uint32_t idx,
++		struct spa_pod_builder *b, struct spa_pod **param)
++{
++	struct spa_audio_info info;
++	struct spa_pod_frame f[1];
++	int res;
++
++	if ((res = aac_eld_a_validate_config(codec, flags, caps, caps_size, &info)) < 0)
++		return res;
++	if (idx > 0)
++		return 0;
++
++	spa_pod_builder_push_object(b, &f[0], SPA_TYPE_OBJECT_Format, id);
++	spa_pod_builder_add(b,
++			SPA_FORMAT_mediaType,      SPA_POD_Id(info.media_type),
++			SPA_FORMAT_mediaSubtype,   SPA_POD_Id(info.media_subtype),
++			SPA_FORMAT_AUDIO_format,   SPA_POD_Id(info.info.raw.format),
++			SPA_FORMAT_AUDIO_rate,     SPA_POD_Int(info.info.raw.rate),
++			SPA_FORMAT_AUDIO_channels, SPA_POD_Int(info.info.raw.channels),
++			SPA_FORMAT_AUDIO_position, SPA_POD_Array(sizeof(uint32_t),
++					SPA_TYPE_Id, info.info.raw.channels, info.info.raw.position),
++			0);
++	*param = spa_pod_builder_pop(b, &f[0]);
++	return *param == NULL ? -EIO : 1;
++}
++
++static void *aac_eld_a_init_props(const struct media_codec *codec, uint32_t flags,
++		const struct spa_dict *settings)
++{
++	struct props_eld_a *p = calloc(1, sizeof(*p));
++	const char *str;
++
++	if (p == NULL)
++		return NULL;
++	p->frames = 1;
++	if (settings && (str = spa_dict_lookup(settings, "bluez5.a2dp.aac_eld_a.frames")) != NULL)
++		p->frames = SPA_CLAMP(atoi(str), 1, AAC_ELD_A_MAX_FRAMES);
++	return p;
++}
++
++static void aac_eld_a_clear_props(void *props)
++{
++	free(props);
++}
++
++static void *aac_eld_a_init(const struct media_codec *codec, uint32_t flags,
++		void *config, size_t config_len, const struct spa_audio_info *info,
++		void *props, size_t mtu)
++{
++	struct props_eld_a *p = props;
++	struct impl_eld_a *this = NULL;
++	struct spa_audio_info config_info;
++	a2dp_aac_eld_a_t conf;
++	size_t payload;
++	int res;
++
++	if ((res = aac_eld_a_validate_config(codec, flags, config, config_len, &config_info)) < 0)
++		goto error;
++	memcpy(&conf, config, sizeof(conf));
++	if (info->media_type != SPA_MEDIA_TYPE_audio ||
++	    info->media_subtype != SPA_MEDIA_SUBTYPE_raw ||
++	    info->info.raw.format != SPA_AUDIO_FORMAT_S16 ||
++	    info->info.raw.rate != config_info.info.raw.rate ||
++	    info->info.raw.channels != config_info.info.raw.channels) {
++		res = -EINVAL;
++		goto error;
++	}
++
++	this = calloc(1, sizeof(*this));
++	if (this == NULL) {
++		res = -errno;
++		goto error;
++	}
++	this->mtu = mtu;
++	this->frames_per_packet = p ? p->frames : 1;
++	this->au_seq = 1;
++
++	/* No fragmentation: a full packet of access units must fit the MTU */
++	if (mtu <= sizeof(struct rtp_header) + AAC_ELD_A_AU_HEADER * this->frames_per_packet) {
++		res = -EINVAL;
++		goto error;
++	}
++	payload = mtu - sizeof(struct rtp_header) - AAC_ELD_A_AU_HEADER * this->frames_per_packet;
++	this->max_bitrate = SPA_MIN((int)(payload * 8 * 48000 / AAC_ELD_A_FRAME / this->frames_per_packet),
++			AAC_ELD_A_GET_BITRATE(conf));
++	this->cur_bitrate = this->max_bitrate;
++
++#define ELD_SET(p, v) do { if ((res = aacEncoder_SetParam(this->aacenc, p, v)) != AACENC_OK) { \
++		spa_log_error(log, "AAC-ELD-A: set " #p " failed: 0x%x", res); res = -EINVAL; goto error; } } while (0)
++
++	if (aacEncOpen(&this->aacenc, 0, config_info.info.raw.channels) != AACENC_OK) {
++		res = -EINVAL;
++		goto error;
++	}
++	ELD_SET(AACENC_AOT, AOT_ER_AAC_ELD);
++	ELD_SET(AACENC_SAMPLERATE, 48000);
++	ELD_SET(AACENC_CHANNELMODE, config_info.info.raw.channels == 2 ? MODE_2 : MODE_1);
++	ELD_SET(AACENC_GRANULE_LENGTH, AAC_ELD_A_FRAME);
++	ELD_SET(AACENC_SBR_MODE, 0);
++	ELD_SET(AACENC_BITRATEMODE, 0);
++	ELD_SET(AACENC_BITRATE, this->cur_bitrate);
++	ELD_SET(AACENC_AFTERBURNER, 1);
++	ELD_SET(AACENC_TRANSMUX, TT_MP4_RAW);
++#undef ELD_SET
++
++	if (aacEncEncode(this->aacenc, NULL, NULL, NULL, NULL) != AACENC_OK) {
++		res = -EINVAL;
++		goto error;
++	}
++	AACENC_InfoStruct enc_info = {};
++	if (aacEncInfo(this->aacenc, &enc_info) != AACENC_OK ||
++	    enc_info.frameLength != AAC_ELD_A_FRAME) {
++		res = -EINVAL;
++		goto error;
++	}
++	this->enc_delay = enc_info.nDelay;
++	this->codesize = AAC_ELD_A_FRAME * config_info.info.raw.channels * 2;
++
++	spa_log_info(log, "AAC-ELD-A: mtu %zu, %d frames/packet, %d bit/s",
++			mtu, this->frames_per_packet, this->cur_bitrate);
++	return this;
++
++error:
++	if (this && this->aacenc)
++		aacEncClose(&this->aacenc);
++	free(this);
++	errno = -res;
++	return NULL;
++}
++
++static void aac_eld_a_deinit(void *data)
++{
++	struct impl_eld_a *this = data;
++	if (this->aacenc)
++		aacEncClose(&this->aacenc);
++	free(this);
++}
++
++static int aac_eld_a_get_block_size(void *data)
++{
++	struct impl_eld_a *this = data;
++	return this->codesize;
++}
++
++static int aac_eld_a_start_encode(void *data,
++		void *dst, size_t dst_size, uint16_t seqnum, uint32_t timestamp)
++{
++	struct impl_eld_a *this = data;
++
++	if (dst_size < sizeof(struct rtp_header))
++		return -EINVAL;
++
++	this->header = (struct rtp_header *)dst;
++	memset(this->header, 0, sizeof(struct rtp_header));
++	this->frames_in_packet = 0;
++
++	this->header->v = 2;
++	this->header->pt = 96;
++	this->header->sequence_number = htons(seqnum);
++	this->header->timestamp = htonl(this->timestamp);
++	return sizeof(struct rtp_header);
++}
++
++static int aac_eld_a_encode(void *data,
++		const void *src, size_t src_size,
++		void *dst, size_t dst_size,
++		size_t *dst_out, int *need_flush)
++{
++	struct impl_eld_a *this = data;
++	uint8_t *out = dst;
++	size_t room;
++	int res;
++
++	if (src == NULL || src_size < (size_t)this->codesize)
++		return -EINVAL;
++
++	room = SPA_MIN(dst_size, this->mtu - (size_t)(out - (uint8_t *)this->header));
++	if (room <= AAC_ELD_A_AU_HEADER)
++		return -ENOSPC;
++
++	void *in_bufs[] = {(void *) src};
++	int in_buf_ids[] = {IN_AUDIO_DATA};
++	int in_buf_sizes[] = {this->codesize};
++	int in_buf_el_sizes[] = {2};
++	AACENC_BufDesc in_buf_desc = {
++		.numBufs = 1, .bufs = in_bufs, .bufferIdentifiers = in_buf_ids,
++		.bufSizes = in_buf_sizes, .bufElSizes = in_buf_el_sizes,
++	};
++	AACENC_InArgs in_args = { .numInSamples = this->codesize / 2 };
++
++	void *out_bufs[] = {out + AAC_ELD_A_AU_HEADER};
++	int out_buf_ids[] = {OUT_BITSTREAM_DATA};
++	int out_buf_sizes[] = {(int)(room - AAC_ELD_A_AU_HEADER)};
++	int out_buf_el_sizes[] = {1};
++	AACENC_BufDesc out_buf_desc = {
++		.numBufs = 1, .bufs = out_bufs, .bufferIdentifiers = out_buf_ids,
++		.bufSizes = out_buf_sizes, .bufElSizes = out_buf_el_sizes,
++	};
++	AACENC_OutArgs out_args = {};
++
++	res = aacEncEncode(this->aacenc, &in_buf_desc, &out_buf_desc, &in_args, &out_args);
++	if (res != AACENC_OK)
++		return -EINVAL;
++
++	this->timestamp += AAC_ELD_A_FRAME;
++	*dst_out = 0;
++	if (out_args.numOutBytes > 0) {
++		uint16_t len = out_args.numOutBytes;
++		out[0] = 0xb0 | ((this->au_seq >> 8) & 0x0f);
++		out[1] = this->au_seq & 0xff;
++		out[2] = 0x10 | ((len >> 8) & 0x0f);
++		out[3] = len & 0xff;
++		this->au_seq = (this->au_seq + 1) & 0x0fff;
++		*dst_out = AAC_ELD_A_AU_HEADER + len;
++		this->frames_in_packet++;
++	}
++
++	/* CBR access units vary around the mean: flush early if another might not fit */
++	size_t used = (out + *dst_out) - (uint8_t *)this->header;
++	size_t next = AAC_ELD_A_AU_HEADER + (size_t)this->cur_bitrate * AAC_ELD_A_FRAME / 48000 / 8 * 5 / 4;
++	if (this->frames_in_packet > 0 &&
++	    (this->frames_in_packet >= this->frames_per_packet ||
++	     used + next > this->mtu || dst_size - *dst_out < next))
++		*need_flush = NEED_FLUSH_ALL;
++	else
++		*need_flush = NEED_FLUSH_NO;
++
++	return out_args.numInSamples * 2;
++}
++
++static int aac_eld_a_abr_process(void *data, size_t unsent)
++{
++	return -ENOTSUP;
++}
++
++static int aac_eld_a_change_bitrate(struct impl_eld_a *this, int bitrate)
++{
++	bitrate = SPA_CLAMP(bitrate, AAC_ELD_A_MIN_BITRATE, this->max_bitrate);
++	if (bitrate == this->cur_bitrate)
++		return 0;
++	if (aacEncoder_SetParam(this->aacenc, AACENC_BITRATE, bitrate) != AACENC_OK)
++		return -EINVAL;
++	this->cur_bitrate = bitrate;
++	return bitrate;
++}
++
++static int aac_eld_a_reduce_bitpool(void *data)
++{
++	struct impl_eld_a *this = data;
++	return aac_eld_a_change_bitrate(this, this->cur_bitrate * 3 / 4);
++}
++
++static int aac_eld_a_increase_bitpool(void *data)
++{
++	struct impl_eld_a *this = data;
++	return aac_eld_a_change_bitrate(this, this->cur_bitrate * 5 / 4);
++}
++
++static void aac_eld_a_get_delay(void *data, uint32_t *encoder, uint32_t *decoder)
++{
++	struct impl_eld_a *this = data;
++	if (encoder)
++		*encoder = this->enc_delay;
++	if (decoder)
++		*decoder = 0;
++}
++
++const struct media_codec a2dp_codec_aac_eld_a = {
++	.id = SPA_BLUETOOTH_AUDIO_CODEC_AAC_ELD_A,
++	.kind = MEDIA_CODEC_A2DP,
++	.codec_id = A2DP_CODEC_VENDOR,
++	.vendor = { .vendor_id = AAC_ELD_A_VENDOR_ID,
++		.codec_id = AAC_ELD_A_CODEC_ID },
++	.name = "aac_eld_a",
++	.description = "AAC-ELD (Apple)",
++	.fill_caps = aac_eld_a_fill_caps,
++	.select_config = aac_eld_a_select_config,
++	.enum_config = aac_eld_a_enum_config,
++	.validate_config = aac_eld_a_validate_config,
++	.init_props = aac_eld_a_init_props,
++	.clear_props = aac_eld_a_clear_props,
++	.init = aac_eld_a_init,
++	.deinit = aac_eld_a_deinit,
++	.get_block_size = aac_eld_a_get_block_size,
++	.start_encode = aac_eld_a_start_encode,
++	.encode = aac_eld_a_encode,
++	.abr_process = aac_eld_a_abr_process,
++	.reduce_bitpool = aac_eld_a_reduce_bitpool,
++	.increase_bitpool = aac_eld_a_increase_bitpool,
++	.set_log = codec_set_log,
++	.get_delay = aac_eld_a_get_delay,
++};
++
+ MEDIA_CODEC_EXPORT_DEF(
+ 	"aac",
+ 	&a2dp_codec_aac,
+-	&a2dp_codec_aac_eld
++	&a2dp_codec_aac_eld,
++	&a2dp_codec_aac_eld_a
+ );
+diff -ru a/spa/plugins/bluez5/bluez5-dbus.c b/spa/plugins/bluez5/bluez5-dbus.c
+--- a/spa/plugins/bluez5/bluez5-dbus.c
++++ b/spa/plugins/bluez5/bluez5-dbus.c
+@@ -3753,6 +3753,7 @@
+ 	case SPA_BLUETOOTH_AUDIO_CODEC_LDAC:
+ 		return 125 * SPA_NSEC_PER_MSEC;
+ 	case SPA_BLUETOOTH_AUDIO_CODEC_AAC_ELD:
++	case SPA_BLUETOOTH_AUDIO_CODEC_AAC_ELD_A:
+ 	case SPA_BLUETOOTH_AUDIO_CODEC_APTX_LL:
+ 	case SPA_BLUETOOTH_AUDIO_CODEC_APTX_LL_DUPLEX:
+ 	case SPA_BLUETOOTH_AUDIO_CODEC_FASTSTREAM:
+diff -ru a/spa/plugins/bluez5/codec-loader.c b/spa/plugins/bluez5/codec-loader.c
+--- a/spa/plugins/bluez5/codec-loader.c
++++ b/spa/plugins/bluez5/codec-loader.c
+@@ -35,6 +35,7 @@
+ 		SPA_BLUETOOTH_AUDIO_CODEC_LDAC,
+ 		SPA_BLUETOOTH_AUDIO_CODEC_APTX_HD,
+ 		SPA_BLUETOOTH_AUDIO_CODEC_APTX,
++		SPA_BLUETOOTH_AUDIO_CODEC_AAC_ELD_A,
+ 		SPA_BLUETOOTH_AUDIO_CODEC_AAC,
+ 		SPA_BLUETOOTH_AUDIO_CODEC_OPUS_G,
+ 		SPA_BLUETOOTH_AUDIO_CODEC_LC3PLUS_HR,
