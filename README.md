@@ -44,9 +44,10 @@ services.airpods-aac-eld = {
 };
 ```
 
-This replaces `services.pipewire.package` with a patched PipeWire and points
+This sets `services.pipewire.package` to a patched PipeWire and points
 WirePlumber at it. Only PipeWire itself is rebuilt, not everything that links
-against it.
+against it. If you already patch PipeWire, pass yours as
+`services.airpods-aac-eld.basePackage` and the codec is added on top.
 
 ### Other distributions
 
