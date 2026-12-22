@@ -15,7 +15,7 @@ PipeWire 1.6.12, NixOS unstable.
 |---|---|---|
 | Codec | AAC | Apple AAC-ELD, 48 kHz stereo, up to 256 kbps |
 | Audio per packet | ~21 ms | 10 ms (1 frame, as iOS Game Mode) |
-| Buffer the AirPods report | ~150 ms | 28-35 ms |
+| Buffer the AirPods report | ~150 ms | 28-35 ms (30 ms on AirPods Max 2) |
 
 The buffer is the playback delay the AirPods themselves report over
 Bluetooth. Total latency to your ears also includes PipeWire's own buffering,
@@ -79,6 +79,9 @@ monitor.bluez.rules = [
   }
 ]
 ```
+
+AirPods Max 2 need this: the default of 1 frame sounded broken on them, while
+2 and 3 frames played cleanly.
 
 ## How it works
 
