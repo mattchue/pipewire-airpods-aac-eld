@@ -15,7 +15,7 @@ PipeWire 1.6.12, NixOS unstable.
 |---|---|---|
 | Codec | AAC | Apple AAC-ELD, 48 kHz stereo, up to 256 kbps |
 | Audio per packet | ~21 ms | 10 ms (1 frame, as iOS Game Mode) |
-| Buffer the AirPods report | ~150 ms | 28-35 ms (30 ms on AirPods Max 2) |
+| Buffer the AirPods report | ~150 ms | 28-35 ms on AirPods Pro 2, 34-57 ms on AirPods Max 2 |
 
 The buffer is the playback delay the AirPods themselves report over
 Bluetooth. Total latency to your ears also includes PipeWire's own buffering,
@@ -60,9 +60,9 @@ the service as your user:
 python3 airpods-game-mode.py AA:BB:CC:DD:EE:FF
 ```
 
-It needs only Python 3 and `busctl`. It never connects to the AirPods
+It needs only Python 3, `busctl` and `pactl`. It never connects to the AirPods
 itself, so it won't pull them away from an iPhone: it waits until they're
-connected, then sends the command on connect and whenever audio starts.
+connected and playing, then switches them and checks that the buffer moved.
 It also writes `$XDG_RUNTIME_DIR/airpods-game-mode.json` with the codec and
 the reported buffer, for status bars.
 
@@ -80,8 +80,25 @@ monitor.bluez.rules = [
 ]
 ```
 
-AirPods Max 2 need this: the default of 1 frame sounded broken on them, while
-2 and 3 frames played cleanly.
+## Game Mode on and off
+
+AirPods in `gameMode.addresses` go into Game Mode whenever they connect. Ones
+in `gameMode.onDemand` stay normal until you switch them, while audio plays:
+
+```bash
+airpods-game-mode set AA:BB:CC:DD:EE:FF on
+```
+
+**Always switch back rather than just stopping the service.** AirPods Max 2
+keep a low buffer for every codec, across reconnects and re-pairing, until they
+are told 150 again. Earlier versions of this service never did that. If yours
+are stuck (warbling, a low reported buffer), run this version with them in
+`onDemand` and play something, or factory reset them.
+
+**If another app holds the AirPods' control session,** a second one can silence
+its microphone (seen with Pods on AirPods Max 2). Set `gameMode.command` so that
+app sends the request instead. Pods needs a small patch for this, which isn't
+upstream.
 
 ## How it works
 

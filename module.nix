@@ -32,11 +32,29 @@ in
         example = [ "AA:BB:CC:DD:EE:FF" ];
         description = ''
           Bluetooth addresses of AirPods to put into Game Mode (a ~30 ms
-          playback buffer) whenever they connect. Empty means no service.
+          playback buffer) whenever they connect.
+        '';
+      };
+      onDemand = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [ "AA:BB:CC:DD:EE:FF" ];
+        description = ''
+          Addresses of AirPods that stay at their normal buffer until
+          `airpods-game-mode set ADDRESS on`.
+        '';
+      };
+      command = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "pods set audio_latency {ms}";
+        description = ''
+          Command that sends a latency request through an app that already
+          holds the AirPods' control session, instead of opening a second one.
         '';
       };
       latency = lib.mkOption {
-        type = lib.types.ints.between 10 150;
+        type = lib.types.enum [ 30 60 ];
         default = 30;
         description = "Buffer target in milliseconds. iPhone Game Mode uses 30.";
       };
@@ -47,10 +65,15 @@ in
     services.pipewire.package = pipewire;
     services.pipewire.wireplumber.package = pkgs.wireplumber.override { inherit pipewire; };
 
-    systemd.user.services.airpods-game-mode = lib.mkIf (cfg.gameMode.addresses != [ ]) {
+    environment.systemPackages = [ gameMode ];
+
+    systemd.user.services.airpods-game-mode = lib.mkIf (cfg.gameMode.addresses ++ cfg.gameMode.onDemand != [ ]) {
       description = "Low-latency (Game Mode) buffer for AirPods";
       wantedBy = [ "default.target" ];
-      path = [ pkgs.systemd ];
+      path = [
+        pkgs.systemd
+        pkgs.pulseaudio
+      ];
       serviceConfig = {
         ExecStart = lib.escapeShellArgs (
           [
@@ -58,6 +81,14 @@ in
             "--latency"
             (toString cfg.gameMode.latency)
           ]
+          ++ lib.optionals (cfg.gameMode.command != null) [
+            "--command"
+            cfg.gameMode.command
+          ]
+          ++ lib.concatMap (a: [
+            "--on-demand"
+            a
+          ]) cfg.gameMode.onDemand
           ++ cfg.gameMode.addresses
         );
         Restart = "always";
