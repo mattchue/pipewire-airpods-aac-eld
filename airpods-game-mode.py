@@ -7,8 +7,11 @@ playback delay instead of ~150 ms. Pair with PipeWire's Apple AAC-ELD codec
 (pipewire-airpods-aac-eld.patch), which sends 10 ms packets.
 
 For each address given, this waits until the AirPods are connected (it never
-pages them, so it won't pull them away from an iPhone), opens AACP, and sends
-the command on connect and again whenever an audio stream starts.
+pages them, so it won't pull them away from an iPhone) and sends the command on
+connect and again whenever an audio stream starts. Each time it opens AACP,
+sends only the command and closes the channel. It must not send the AACP
+handshake: on AirPods Max 2 a second handshake stops the microphone of the
+app that owns the control channel (Pods, LibrePods) from starting.
 
 It also writes $XDG_RUNTIME_DIR/airpods-game-mode.json for the desktop bar:
 {"devices": [{"address", "connected", "game_mode", "requested_ms",
@@ -21,16 +24,12 @@ Usage: airpods-game-mode [--latency MS] ADDRESS...
 import argparse
 import json
 import os
-import select
 import socket
 import subprocess
 import sys
 import time
 
 AACP_PSM = 0x1001
-HANDSHAKE = "00 00 04 00 01 00 02 00 00 00 00 00 00 00 00 00"
-SET_FEATURES = "04 00 04 00 4d 00 ff 00 00 00 00 00 00 00"
-NOTIFICATIONS = "04 00 04 00 0f 00 ff ff ff ff"
 
 
 def log(msg):
@@ -100,11 +99,11 @@ def transport(addr):
     return (False, None, None)
 
 
-class Aacp:
+class AirPods:
     def __init__(self, addr, latency):
         self.addr = addr
         self.latency = latency
-        self.sock = None
+        self.requested = False
         self.was_streaming = False
         self.codec = None
         self.delay_ms = None
@@ -112,81 +111,44 @@ class Aacp:
     def status(self):
         return {
             "address": self.addr,
-            "connected": self.sock is not None,
-            "game_mode": self.sock is not None,
+            "connected": self.requested,
+            "game_mode": self.requested,
             "requested_ms": self.latency,
             "streaming": self.was_streaming,
             "codec": self.codec,
             "delay_ms": self.delay_ms,
         }
 
-    def send(self, hexstr):
-        self.sock.send(bytes.fromhex(hexstr))
-
     def send_latency(self):
+        """Send the command on a short-lived channel; False if that failed."""
         # Step down like iPhone does (150, 60, 30): jumping straight to 30
         # once left the AirPods reporting a 0 ms delay instead of ~32 ms.
-        for ms in (60, self.latency) if self.latency < 60 else (self.latency,):
-            self.send("04 00 04 00 09 00 0b %02x 00 00 00" % ms)
-            time.sleep(1)
-        log("%s: requested %d ms buffer" % (self.addr, self.latency))
-
-    def open(self):
-        s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET,
-                          socket.BTPROTO_L2CAP)
-        s.settimeout(5)
+        steps = (60, self.latency) if self.latency < 60 else (self.latency,)
         try:
-            s.connect((self.addr, AACP_PSM))
+            with socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET,
+                               socket.BTPROTO_L2CAP) as s:
+                s.settimeout(5)
+                s.connect((self.addr, AACP_PSM))
+                for ms in steps:
+                    s.send(bytes.fromhex("04 00 04 00 09 00 0b %02x 00 00 00" % ms))
+                    time.sleep(0.6)
         except OSError as e:
-            s.close()
-            log("%s: AACP connect failed: %s" % (self.addr, e))
+            log("%s: latency request failed: %s" % (self.addr, e))
             return False
-        s.setblocking(False)
-        self.sock = s
-        self.send(HANDSHAKE)
-        time.sleep(0.3)
-        self.send(SET_FEATURES)
-        self.send(NOTIFICATIONS)
-        time.sleep(0.3)
-        self.send_latency()
-        self.was_streaming = False
-        log("%s: AACP open" % self.addr)
+        log("%s: requested %d ms buffer" % (self.addr, self.latency))
         return True
 
-    def close(self):
-        if self.sock:
-            self.sock.close()
-            self.sock = None
-            log("%s: AACP closed" % self.addr)
-
-    def drain(self):
-        """Read and discard incoming packets; False once the link is gone."""
-        try:
-            while True:
-                if not self.sock.recv(1024):
-                    return False
-        except BlockingIOError:
-            return True
-        except OSError:
-            return False
-
     def tick(self):
-        if self.sock is None:
+        if not is_connected(self.addr):
+            self.requested = self.was_streaming = False
             self.codec = self.delay_ms = None
-            self.was_streaming = False
-            if is_connected(self.addr):
-                self.open()
             return
-        if not self.drain() or not is_connected(self.addr):
-            self.close()
+        if not self.requested:
+            self.requested = self.send_latency()
             return
         now, self.codec, self.delay_ms = transport(self.addr)
-        if now and not self.was_streaming:
-            try:
-                self.send_latency()
-            except OSError:
-                self.close()
-                return
+        if now and not self.was_streaming and not self.send_latency():
+            return
         self.was_streaming = now
 
 
@@ -218,18 +180,14 @@ def main():
     a = p.parse_args()
     if not 1 <= a.latency <= 255:
         sys.exit("--latency must be 1-255 ms")
-    devices = [Aacp(addr.upper(), a.latency) for addr in a.addresses]
+    devices = [AirPods(addr.upper(), a.latency) for addr in a.addresses]
     path = status_path()
     last = None
     while True:
         for d in devices:
             d.tick()
         last = write_status(path, devices, last)
-        socks = [d.sock for d in devices if d.sock]
-        if socks:
-            select.select(socks, [], [], 2)
-        else:
-            time.sleep(3)
+        time.sleep(2)
 
 
 if __name__ == "__main__":

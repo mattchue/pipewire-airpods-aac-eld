@@ -5,7 +5,8 @@ Linux: AAC-ELD at 48 kHz stereo, sent in 10 ms packets like iOS Game Mode.
 A small companion service sends the AirPods Apple's Game Mode command, which
 shrinks their playback buffer from about 150 ms to about 30 ms.
 
-Experimental. Tested only with AirPods Pro 2 (A2698, Lightning case) on
+Experimental. Tested only with AirPods Max 2 (A3454) and AirPods Pro 2
+(A2698, Lightning case) on
 PipeWire 1.6.12, NixOS unstable.
 
 ## What you get
